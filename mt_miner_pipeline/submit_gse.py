@@ -224,7 +224,7 @@ def main() -> None:
     if not run_srr_script.is_file():
         raise FileNotFoundError(f"SRR runner script not found: {run_srr_script}")
 
-    log_dir = results_root / f"run_{gse.lower()}"
+    log_dir = results_root / f"run_{out_gse.lower()}"
     geo_dir = processed_root / out_gse
     log_dir.mkdir(parents=True, exist_ok=True)
     geo_dir.mkdir(parents=True, exist_ok=True)
