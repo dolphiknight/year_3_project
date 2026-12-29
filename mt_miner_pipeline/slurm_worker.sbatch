@@ -1,8 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=mt_miner
+#SBATCH --partition=glacier
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=16G
-#SBATCH --time=02:00:00
+#SBATCH --mem=12G
+#SBATCH --time=04:00:00
+#SBATCH --signal=B:TERM@300
 set -euo pipefail
 
 if [[ $# -lt 3 ]]; then
@@ -38,10 +40,32 @@ if [[ -z "${SRR}" ]]; then
 fi
 
 THREADS="${SLURM_CPUS_PER_TASK:-4}"
-TEMP_DIR="${PROCESSED_ROOT}/_tmp/${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}"
+JOB_ID_SAFE="${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID:-$$}}"
+TEMP_DIR="/tmp/mt_miner_${JOB_ID_SAFE}_${SLURM_ARRAY_TASK_ID}"
 mkdir -p "${TEMP_DIR}"
-trap 'rm -rf "${TEMP_DIR}"' EXIT
 export TMPDIR="${TEMP_DIR}"
+
+CHILD_PID=""
+SIGNALLED=0
+EXIT_CODE=0
+
+cleanup() {
+    rm -rf "${TEMP_DIR}"
+}
+
+forward_signal() {
+    SIGNALLED=1
+    echo "[$(date '+%H:%M:%S')] Received termination signal for ${SRR}; forwarding SIGTERM to worker"
+    if [[ -n "${CHILD_PID}" ]] && kill -0 "${CHILD_PID}" 2>/dev/null; then
+        kill -TERM "${CHILD_PID}" 2>/dev/null || true
+        wait "${CHILD_PID}" || EXIT_CODE=$?
+    else
+        EXIT_CODE=143
+    fi
+}
+
+trap cleanup EXIT
+trap forward_signal TERM INT
 
 if [[ -n "${MT_MINER_CONDA_SH:-}" && -f "${MT_MINER_CONDA_SH}" ]]; then
     set +u
@@ -55,20 +79,30 @@ elif command -v conda >/dev/null 2>&1; then
     set -u
 fi
 
-for tool in fastq-dump bwa samtools bcftools; do
+for tool in fastq-dump vdb-dump curl bwa samtools bcftools; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "Missing tool in PATH: ${tool}" >&2
         exit 1
     fi
 done
 
-echo "[$(date '+%H:%M:%S')] Starting ${SRR} (task ${SLURM_ARRAY_TASK_ID})"
+echo "[$(date '+%H:%M:%S')] Starting ${SRR} (task ${SLURM_ARRAY_TASK_ID}, host=$(hostname), tmp=${TEMP_DIR})"
 python3 -u "${RUN_SRR_SCRIPT}" \
     --srr "${SRR}" \
     --threads "${THREADS}" \
     --temp-dir "${TEMP_DIR}" \
-    "${PY_ARGS[@]+"${PY_ARGS[@]}"}"
-echo "[$(date '+%H:%M:%S')] Finished ${SRR}"
+    "${PY_ARGS[@]+"${PY_ARGS[@]}"}" &
+CHILD_PID=$!
 
+set +e
+wait "${CHILD_PID}"
+WAIT_RC=$?
+if [[ "${SIGNALLED}" -eq 0 ]]; then
+    EXIT_CODE="${WAIT_RC}"
+fi
+set -e
+
+echo "[$(date '+%H:%M:%S')] Finished ${SRR} (exit=${EXIT_CODE})"
+exit "${EXIT_CODE}"
 
 

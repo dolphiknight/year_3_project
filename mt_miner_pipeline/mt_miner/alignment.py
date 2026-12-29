@@ -57,8 +57,7 @@ def collect_nuclear_scores(
     bwa_cmd: list[str],
     mt_contigs: set[str],
     nuc_best_as: dict[tuple[str, int], int],
-    is_paired: bool,
-    quiet: bool,
+    quiet: bool = True,
 ) -> None:
     bwa_stderr = subprocess.DEVNULL if quiet else None
     with subprocess.Popen(
@@ -83,11 +82,11 @@ def collect_nuclear_scores(
             if as_score is None:
                 continue
             raw_qname = parts[0]
-            if is_paired:
-                key = (raw_qname, get_read_end(flag))
-            else:
+            if not (flag & 1) and "__MTEND" in raw_qname:
                 qname, end_str = raw_qname.rsplit("__MTEND", 1)
                 key = (qname, int(end_str))
+            else:
+                key = (raw_qname, get_read_end(flag))
             prev = nuc_best_as.get(key)
             if prev is None or as_score > prev:
                 nuc_best_as[key] = as_score
@@ -138,9 +137,7 @@ def filter_sam_against_nuclear(
         log_step(f"nuclear genome comparison ({block_name}, 0 mapped reads)", t0)
         return mt_sam_path, 0, 0
 
-    nuc_r1_path = work_dir / "temp_nuc_r1.fastq"
-    nuc_r2_path = work_dir / "temp_nuc_r2.fastq"
-    nuc_single_path = work_dir / "temp_nuc_single.fastq"
+    nuc_mixed_path = work_dir / "temp_nuc_mixed.fastq"
 
     paired_qnames: set[str] = set()
     by_qname: dict[str, set[int]] = {}
@@ -151,61 +148,42 @@ def filter_sam_against_nuclear(
             paired_qnames.add(qname)
 
     has_paired = False
-    has_single = False
-    with (
-        nuc_r1_path.open("w", encoding="utf-8") as r1_f,
-        nuc_r2_path.open("w", encoding="utf-8") as r2_f,
-        nuc_single_path.open("w", encoding="utf-8") as s_f,
-    ):
+    has_any = False
+    with nuc_mixed_path.open("w", encoding="utf-8") as mix_f:
         for qname in sorted(paired_qnames):
             seq1, qual1 = read_seqs[(qname, 1)]
             seq2, qual2 = read_seqs[(qname, 2)]
-            r1_f.write(f"@{qname}\n{seq1}\n+\n{qual1}\n")
-            r2_f.write(f"@{qname}\n{seq2}\n+\n{qual2}\n")
+            mix_f.write(f"@{qname}\n{seq1}\n+\n{qual1}\n@{qname}\n{seq2}\n+\n{qual2}\n")
             has_paired = True
+            has_any = True
         for (qname, end), (seq, qual) in read_seqs.items():
             if qname in paired_qnames and end in (1, 2):
                 continue
-            s_f.write(f"@{qname}__MTEND{end}\n{seq}\n+\n{qual}\n")
-            has_single = True
+            mix_f.write(f"@{qname}__MTEND{end}\n{seq}\n+\n{qual}\n")
+            has_any = True
 
     nuc_best_as: dict[tuple[str, int], int] = {}
     try:
-        if has_paired:
-            collect_nuclear_scores(
+        if has_any:
+            bwa_cmd = ["bwa", "mem"]
+            if has_paired:
+                bwa_cmd.append("-p")
+            bwa_cmd.extend(
                 [
-                    "bwa",
-                    "mem",
                     "-t",
                     str(threads),
                     str(nuclear_ref_fasta),
-                    str(nuc_r1_path),
-                    str(nuc_r2_path),
-                ],
-                mt_contigs=mt_contigs,
-                nuc_best_as=nuc_best_as,
-                is_paired=True,
-                quiet=quiet,
+                    str(nuc_mixed_path),
+                ]
             )
-        if has_single:
             collect_nuclear_scores(
-                [
-                    "bwa",
-                    "mem",
-                    "-t",
-                    str(threads),
-                    str(nuclear_ref_fasta),
-                    str(nuc_single_path),
-                ],
+                bwa_cmd,
                 mt_contigs=mt_contigs,
                 nuc_best_as=nuc_best_as,
-                is_paired=False,
                 quiet=quiet,
             )
     finally:
-        nuc_r1_path.unlink(missing_ok=True)
-        nuc_r2_path.unlink(missing_ok=True)
-        nuc_single_path.unlink(missing_ok=True)
+        nuc_mixed_path.unlink(missing_ok=True)
 
     discard_keys = {
         key
@@ -249,6 +227,7 @@ def sam2bam(
     gse: str | None,
     threads: int,
 ) -> Path:
+    out_bam_path.parent.mkdir(parents=True, exist_ok=True)
     view_cmd = ["samtools", "view", "-b", "-F", "4", "-"]
     sort_cmd = [
         "samtools",
@@ -300,6 +279,7 @@ def pileup_bam(
     quiet: bool = True,
 ) -> Path:
     pileup_file_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pileup_path = pileup_file_path.with_suffix(pileup_file_path.suffix + ".tmp")
     pileup_cmd = [
         "bcftools",
         "mpileup",
@@ -314,14 +294,15 @@ def pileup_bam(
     ]
     mpileup_stderr = subprocess.DEVNULL if quiet else None
     t0 = log_step(f"bcftools mpileup ({label})")
-    with pileup_file_path.open("w", encoding="utf-8") as out_f:
-        subprocess.run(pileup_cmd, stdout=out_f, stderr=mpileup_stderr, check=True)
+    try:
+        with tmp_pileup_path.open("w", encoding="utf-8") as out_f:
+            subprocess.run(pileup_cmd, stdout=out_f, stderr=mpileup_stderr, check=True)
+        if not (tmp_pileup_path.exists() and tmp_pileup_path.stat().st_size > 0):
+            raise RuntimeError(f"Failed creating pileup for {label} in SRR: {srr_id}, GSE: {gse}.")
+        tmp_pileup_path.replace(pileup_file_path)
+    finally:
+        tmp_pileup_path.unlink(missing_ok=True)
     log_step(f"bcftools mpileup ({label})", t0)
-
-    if not (pileup_file_path.exists() and pileup_file_path.stat().st_size > 0):
-        raise RuntimeError(f"Failed creating pileup for {label} in SRR: {srr_id}, GSE: {gse}.")
     return pileup_file_path
-
-
 
 

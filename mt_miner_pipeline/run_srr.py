@@ -3,6 +3,10 @@ import argparse
 
 from mt_miner.config import (
     DEFAULT_BLOCK_SIZE,
+    DEFAULT_CHECKPOINT_INTERVAL,
+    DEFAULT_DOWNLOAD_CONNECTIONS,
+    DEFAULT_DOWNLOAD_TIMEOUT,
+    DEFAULT_EXCLUDE_EDGES,
     DEFAULT_MAX_RETRIES,
     DEFAULT_MIN_DEPTH,
     DEFAULT_NUCLEAR_REF_FASTA,
@@ -19,9 +23,9 @@ from mt_miner.pipeline import process_single_srr
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Iteratively download SRA read blocks, align to the mitochondrial reference genome, "
-            "filter out reads with a higher nuclear alignment score (AS), merge cumulative coverage, "
-            "and stop once coverage reaches a plateau."
+            "Download SRA run once to local temp storage, iteratively extract read blocks, "
+            "align to the mitochondrial reference genome, optionally filter nuclear reads, "
+            "merge cumulative coverage, checkpoint progress, and stop upon plateau or targets."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -40,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--gse",
         default=None,
         metavar="NAME",
-        help="Output GSE/study subdirectory name under --processed-root (None saves directly under <processed-root>/<srr>).",
+        help="Output GSE/study subdirectory name under --processed-root.",
     )
     io_group.add_argument(
         "--processed-root",
@@ -52,57 +56,85 @@ def build_parser() -> argparse.ArgumentParser:
         "--temp-dir",
         default=None,
         metavar="DIR",
-        help="Temporary directory passed as TMPDIR to fastq-dump (None uses system default TMPDIR).",
+        help="Local temporary directory for .sra cache, FASTQ blocks, and scratch files.",
     )
     io_group.add_argument(
         "--keep-fastq",
         action="store_true",
-        help="Keep downloaded FASTQ block files under <work_dir>/fastq instead of deleting them after alignment.",
+        help="Keep extracted FASTQ block files under <work_dir>/fastq.",
     )
     io_group.add_argument(
         "--keep-bam",
         action="store_true",
-        help="Keep per-block BAMs (<work_dir>/blocks) and cumulative BAM (<work_dir>/cumulative_slices/cum_align.bam); deleted when omitted.",
+        help="Keep per-block BAMs and cumulative BAM after completion.",
     )
     io_group.add_argument(
         "--gzip-fastq",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Compress downloaded FASTQ files with gzip (default: %(default)s; auto-enabled when --keep-fastq is set, disabled otherwise).",
+        help="Compress extracted FASTQ files with gzip.",
     )
 
-    iter_group = parser.add_argument_group("Iterative Download & Plateau Criteria")
+    iter_group = parser.add_argument_group("Iterative Extraction & Stop Criteria")
     iter_group.add_argument(
         "--read-mode",
         default="both",
         choices=list(VALID_READ_MODES),
-        help="FASTQ read selection mode: 'both' (paired-end with single-end fallback), 'r1', 'r2', or 'single'.",
+        help="FASTQ read selection mode: 'both', 'r1', 'r2', or 'single'.",
     )
     iter_group.add_argument(
         "--block-size",
         type=int,
         default=DEFAULT_BLOCK_SIZE,
         metavar="INT",
-        help="Number of SRA spots to download per iteration (positive integer).",
+        help="Number of SRA spots extracted per iteration.",
     )
     iter_group.add_argument(
         "--min-depth",
         type=int,
         default=DEFAULT_MIN_DEPTH,
         metavar="INT",
-        help="Minimum read depth required for a genomic position to count as covered in plateau checks.",
+        help="Minimum read depth for a position to count as covered.",
     )
     iter_group.add_argument(
         "--a",
         type=int,
         default=DEFAULT_PLATEAU_A,
         metavar="INT",
-        help="Minimum number of newly covered positions (>= --min-depth) gained per iteration to continue; stops if gain < a.",
+        help="Minimum newly covered positions (>= --min-depth) per iteration to continue.",
+    )
+    iter_group.add_argument(
+        "--max-blocks",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="Optional hard cap on number of blocks processed.",
+    )
+    iter_group.add_argument(
+        "--target-median-depth",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="Optional early-stop target median depth.",
+    )
+    iter_group.add_argument(
+        "--target-covered-pct",
+        type=float,
+        default=None,
+        metavar="PCT",
+        help="Optional early-stop percentage (0-100) of bases with depth >= --min-depth.",
+    )
+    iter_group.add_argument(
+        "--exclude-edges",
+        type=int,
+        default=DEFAULT_EXCLUDE_EDGES,
+        metavar="BP",
+        help="Bases excluded from each linear end of chrM during plateau and target checks.",
     )
     iter_group.add_argument(
         "--include-technical",
         action="store_true",
-        help="Pass --include-technical to fastq-dump when downloading spots.",
+        help="Pass --include-technical to fastq-dump.",
     )
 
     align_group = parser.add_argument_group("Alignment & Nuclear Filtering")
@@ -116,15 +148,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--nuclear-ref-fasta",
         default=DEFAULT_NUCLEAR_REF_FASTA,
         metavar="FASTA",
-        help="Path to the BWA-indexed nuclear reference FASTA; reads with nuclear alignment score (AS) > mitochondrial AS are discarded.",
+        help="Path to the BWA-indexed nuclear reference FASTA.",
     )
     align_group.add_argument(
         "--skip-nuclear-filter",
         action="store_true",
-        help="Skip aligning chrM-mapped reads against the nuclear genome and keep all chrM-mapped reads.",
+        help="Skip aligning chrM-mapped reads against the nuclear genome.",
     )
 
-    exec_group = parser.add_argument_group("Execution, Retries & Debugging")
+    exec_group = parser.add_argument_group("Execution, Download, Checkpointing & Debugging")
     exec_group.add_argument(
         "--threads",
         type=int,
@@ -133,28 +165,54 @@ def build_parser() -> argparse.ArgumentParser:
         help="Number of CPU threads allocated to bwa and samtools.",
     )
     exec_group.add_argument(
+        "--download-connections",
+        type=int,
+        default=DEFAULT_DOWNLOAD_CONNECTIONS,
+        metavar="INT",
+        help="Parallel HTTP range connections for S3 .sra download (1-6).",
+    )
+    exec_group.add_argument(
+        "--download-timeout",
+        type=int,
+        default=DEFAULT_DOWNLOAD_TIMEOUT,
+        metavar="SEC",
+        help="Per-attempt timeout in seconds for download calls.",
+    )
+    exec_group.add_argument(
         "--max-retries",
         type=int,
         default=DEFAULT_MAX_RETRIES,
         metavar="INT",
-        help="Maximum download retry attempts per block when fastq-dump fails.",
+        help="Maximum consecutive retry attempts on download or fastq-dump failure.",
     )
     exec_group.add_argument(
         "--retry-delay",
         type=float,
         default=DEFAULT_RETRY_DELAY,
         metavar="SEC",
-        help="Wait time in seconds between failed fastq-dump retry attempts.",
+        help="Base backoff delay in seconds (scales 1x/3x/6x with jitter).",
+    )
+    exec_group.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        default=DEFAULT_CHECKPOINT_INTERVAL,
+        metavar="INT",
+        help="Refresh cum_pileup.txt and nucleotide_counts.tsv every N blocks.",
+    )
+    exec_group.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Ignore any existing checkpoint.json and start from block 1.",
     )
     exec_group.add_argument(
         "--interactive",
         action="store_true",
-        help="Pause after key steps to preview SAM/BAM/depth/pileup outputs and ask confirmation.",
+        help="Pause after key steps to preview outputs.",
     )
     exec_group.add_argument(
         "--verbose",
         action="store_true",
-        help="Show stderr output from bwa and bcftools instead of suppressing it.",
+        help="Show stderr output from bwa and bcftools.",
     )
     return parser
 
@@ -182,6 +240,14 @@ def main() -> None:
         retry_delay=args.retry_delay,
         temp_dir=args.temp_dir,
         quiet=not args.verbose,
+        download_connections=args.download_connections,
+        download_timeout=args.download_timeout,
+        max_blocks=args.max_blocks,
+        target_median_depth=args.target_median_depth,
+        target_covered_pct=args.target_covered_pct,
+        exclude_edges=args.exclude_edges,
+        checkpoint_interval=args.checkpoint_interval,
+        resume=not args.no_resume,
     )
 
 

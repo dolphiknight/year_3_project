@@ -10,37 +10,42 @@ import matplotlib.pyplot as plt
 
 def pileup_vcf_to_table(vcf_path: Path, out_tsv: Path) -> Path:
     rows_written = 0
-    with vcf_path.open("r", encoding="utf-8") as in_f, out_tsv.open("w", encoding="utf-8") as out_f:
-        out_f.write("chrom\tpos\tref\tA\tC\tG\tT\tother\ttotal_coverage\traw_dp\n")
-        for line in in_f:
-            if line.startswith("#") or not line.strip():
-                continue
-            parts = line.rstrip("\n").split("\t")
-            chrom, pos, _, ref, alt, _, _, info_str, fmt_str, sample_str = parts[:10]
-            ref = ref.upper()
-            alleles = [ref] + [a.upper() for a in alt.split(",") if a != "."]
-            fmt_map = dict(zip(fmt_str.split(":"), sample_str.split(":")))
-            info_map = {}
-            for item in info_str.split(";"):
-                if "=" in item:
-                    k, v = item.split("=", 1)
-                    info_map[k] = v
-            ad_raw = fmt_map.get("AD", "")
-            ad_vals = [int(x) if x.isdigit() else 0 for x in ad_raw.split(",")] if ad_raw else []
-            counts = {"A": 0, "C": 0, "G": 0, "T": 0, "other": 0}
-            for allele, depth in zip(alleles, ad_vals):
-                if allele in {"A", "C", "G", "T"}:
-                    counts[allele] += depth
-                else:
-                    counts["other"] += depth
-            total_cov = int(fmt_map["DP"]) if fmt_map.get("DP", "").isdigit() else sum(counts.values())
-            raw_dp = int(info_map["DP"]) if info_map.get("DP", "").isdigit() else total_cov
-            out_f.write(
-                f"{chrom}\t{pos}\t{ref}\t{counts['A']}\t{counts['C']}\t{counts['G']}\t{counts['T']}\t{counts['other']}\t{total_cov}\t{raw_dp}\n"
-            )
-            rows_written += 1
-    if rows_written == 0:
-        raise RuntimeError(f"No data rows found in {vcf_path}")
+    tmp_tsv = out_tsv.with_suffix(out_tsv.suffix + ".tmp")
+    try:
+        with vcf_path.open("r", encoding="utf-8") as in_f, tmp_tsv.open("w", encoding="utf-8") as out_f:
+            out_f.write("chrom\tpos\tref\tA\tC\tG\tT\tother\ttotal_coverage\traw_dp\n")
+            for line in in_f:
+                if line.startswith("#") or not line.strip():
+                    continue
+                parts = line.rstrip("\n").split("\t")
+                chrom, pos, _, ref, alt, _, _, info_str, fmt_str, sample_str = parts[:10]
+                ref = ref.upper()
+                alleles = [ref] + [a.upper() for a in alt.split(",") if a != "."]
+                fmt_map = dict(zip(fmt_str.split(":"), sample_str.split(":")))
+                info_map = {}
+                for item in info_str.split(";"):
+                    if "=" in item:
+                        k, v = item.split("=", 1)
+                        info_map[k] = v
+                ad_raw = fmt_map.get("AD", "")
+                ad_vals = [int(x) if x.isdigit() else 0 for x in ad_raw.split(",")] if ad_raw else []
+                counts = {"A": 0, "C": 0, "G": 0, "T": 0, "other": 0}
+                for allele, depth in zip(alleles, ad_vals):
+                    if allele in {"A", "C", "G", "T"}:
+                        counts[allele] += depth
+                    else:
+                        counts["other"] += depth
+                total_cov = int(fmt_map["DP"]) if fmt_map.get("DP", "").isdigit() else sum(counts.values())
+                raw_dp = int(info_map["DP"]) if info_map.get("DP", "").isdigit() else total_cov
+                out_f.write(
+                    f"{chrom}\t{pos}\t{ref}\t{counts['A']}\t{counts['C']}\t{counts['G']}\t{counts['T']}\t{counts['other']}\t{total_cov}\t{raw_dp}\n"
+                )
+                rows_written += 1
+        if rows_written == 0:
+            raise RuntimeError(f"No data rows found in {vcf_path}")
+        tmp_tsv.replace(out_tsv)
+    finally:
+        tmp_tsv.unlink(missing_ok=True)
     return out_tsv
 
 
@@ -61,6 +66,12 @@ def write_srr_summary(
     ref_len: int,
     curr_stats: dict[str, int | float],
     prev_stats: dict[str, int | float],
+    status: str = "completed",
+    exclude_edges: int = 0,
+    max_blocks: int | None = None,
+    target_median_depth: float | None = None,
+    target_covered_pct: float | None = None,
+    download_connections: int = 2,
 ) -> Path:
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     added_loci = int(curr_stats["covered_loci_ge_min_depth"]) - int(prev_stats["covered_loci_ge_min_depth"])
@@ -70,10 +81,16 @@ def write_srr_summary(
     row = {
         "gse": gse or "",
         "srr": srr_id,
+        "status": status,
         "read_mode": read_mode,
         "block_size": block_size,
         "min_depth": min_depth,
         "plateau_a": a,
+        "exclude_edges": exclude_edges,
+        "max_blocks": "" if max_blocks is None else max_blocks,
+        "target_median_depth": "" if target_median_depth is None else target_median_depth,
+        "target_covered_pct": "" if target_covered_pct is None else target_covered_pct,
+        "download_connections": download_connections,
         "blocks_downloaded": blocks_downloaded,
         "total_reads_processed": total_reads_processed,
         "nuclear_filter_enabled": nuclear_filter_enabled,
@@ -84,6 +101,7 @@ def write_srr_summary(
         "ref_length": ref_len,
         "final_covered_bases": int(curr_stats["covered_bases"]),
         "final_covered_loci_ge_min_depth": int(curr_stats["covered_loci_ge_min_depth"]),
+        "final_covered_pct_ge_min_depth": f"{float(curr_stats.get('covered_pct_ge_min_depth', 0.0)):.4f}",
         "final_mean_depth": f"{float(curr_stats['mean_depth']):.4f}",
         "final_median_depth": f"{float(curr_stats['median_depth']):.4f}",
         "final_max_depth": int(curr_stats["max_depth"]),
@@ -91,10 +109,12 @@ def write_srr_summary(
         "last_iter_added_mean_depth": f"{added_mean_depth:.4f}",
         "last_iter_added_median_depth": f"{added_median_depth:.4f}",
     }
-    with summary_path.open("w", encoding="utf-8", newline="") as f:
+    tmp_path = summary_path.with_suffix(summary_path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(row.keys()), delimiter="\t")
         writer.writeheader()
         writer.writerow(row)
+    tmp_path.replace(summary_path)
     return summary_path
 
 
@@ -171,7 +191,6 @@ def approve_res(file_type: str, filepath: Path, label: str, srr_id: str, gse: st
         raise ValueError(f"Unsupported file_type: {file_type}")
     print("\n".join(preview_first_lines(cmd, n_lines=10)))
     ask2continue(f"GSE={gse_label}, SRR={srr_id}, block={label}")
-
 
 
 

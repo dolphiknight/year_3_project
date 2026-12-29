@@ -19,15 +19,30 @@ def coverage_bam(
     return depth_file_path
 
 
-def count_covered_loci(depth_file_path: Path, min_depth: int = 500) -> int:
+def _pos_in_eval_window(pos: int, ref_len: int | None, exclude_edges: int) -> bool:
+    if exclude_edges <= 0 or ref_len is None:
+        return True
+    return exclude_edges < pos <= (ref_len - exclude_edges)
+
+
+def count_covered_loci(
+    depth_file_path: Path,
+    min_depth: int = 500,
+    ref_len: int | None = None,
+    exclude_edges: int = 0,
+) -> int:
     if not depth_file_path.exists():
         return 0
     covered = 0
     with depth_file_path.open(mode="r", encoding="utf-8") as f:
         for line in f:
             parts = line.strip().split("\t")
-            if len(parts) >= 3 and int(parts[2]) >= min_depth:
-                covered += 1
+            if len(parts) >= 3:
+                pos = int(parts[1])
+                if not _pos_in_eval_window(pos, ref_len, exclude_edges):
+                    continue
+                if int(parts[2]) >= min_depth:
+                    covered += 1
     return covered
 
 
@@ -36,9 +51,21 @@ def sample_reach_depth_plateau(
     prev_depth_file_path: Path,
     a: int = 10,
     min_depth: int = 500,
+    ref_len: int | None = None,
+    exclude_edges: int = 0,
 ) -> bool:
-    curr_covered = count_covered_loci(curr_depth_file_path, min_depth=min_depth)
-    prev_covered = count_covered_loci(prev_depth_file_path, min_depth=min_depth)
+    curr_covered = count_covered_loci(
+        curr_depth_file_path,
+        min_depth=min_depth,
+        ref_len=ref_len,
+        exclude_edges=exclude_edges,
+    )
+    prev_covered = count_covered_loci(
+        prev_depth_file_path,
+        min_depth=min_depth,
+        ref_len=ref_len,
+        exclude_edges=exclude_edges,
+    )
     return (curr_covered - prev_covered) < a
 
 
@@ -76,8 +103,12 @@ def update_cumulative(
     threads: int,
 ) -> None:
     if not cum_tree["cum_align_path"].exists():
-        shutil.copy2(block_bam_path, cum_tree["cum_align_path"])
-        shutil.copy2(block_coverage_path, cum_tree["cum_coverage_path"])
+        tmp_bam = cum_tree["new_cum_align_path"]
+        tmp_cov = cum_tree["new_cum_coverage_path"]
+        shutil.copy2(block_bam_path, tmp_bam)
+        tmp_bam.replace(cum_tree["cum_align_path"])
+        shutil.copy2(block_coverage_path, tmp_cov)
+        tmp_cov.replace(cum_tree["cum_coverage_path"])
         return
 
     merge_bams(
@@ -100,11 +131,14 @@ def compute_depth_stats(
     depth_file_path: Path,
     ref_len: int,
     min_depth: int = 500,
+    exclude_edges: int = 0,
 ) -> dict[str, int | float]:
+    eval_ref_len = max(0, ref_len - 2 * exclude_edges) if exclude_edges > 0 else ref_len
     if not depth_file_path.exists():
         return {
             "covered_bases": 0,
             "covered_loci_ge_min_depth": 0,
+            "covered_pct_ge_min_depth": 0.0,
             "mean_depth": 0.0,
             "median_depth": 0.0,
             "max_depth": 0,
@@ -117,6 +151,9 @@ def compute_depth_stats(
         for line in f:
             parts = line.strip().split("\t")
             if len(parts) >= 3:
+                pos = int(parts[1])
+                if not _pos_in_eval_window(pos, ref_len, exclude_edges):
+                    continue
                 d = int(parts[2])
                 depths.append(d)
                 total_depth += d
@@ -125,16 +162,18 @@ def compute_depth_stats(
                 if d >= min_depth:
                     covered_ge_min += 1
     covered_bases = len(depths)
-    denom = max(ref_len, covered_bases)
+    denom = max(eval_ref_len, covered_bases)
     if denom == 0:
         return {
             "covered_bases": 0,
             "covered_loci_ge_min_depth": 0,
+            "covered_pct_ge_min_depth": 0.0,
             "mean_depth": 0.0,
             "median_depth": 0.0,
             "max_depth": 0,
         }
     mean_depth = total_depth / denom
+    covered_pct = (100.0 * covered_ge_min) / denom
     zero_count = denom - covered_bases
     depths.sort()
 
@@ -152,6 +191,7 @@ def compute_depth_stats(
     return {
         "covered_bases": covered_bases,
         "covered_loci_ge_min_depth": covered_ge_min,
+        "covered_pct_ge_min_depth": covered_pct,
         "mean_depth": mean_depth,
         "median_depth": median_depth,
         "max_depth": max_depth,
