@@ -20,6 +20,8 @@ from mt_miner.config import (
     SRR_PATTERN,
 )
 
+CHUNK_SIZE_BYTES = 32 * 1024 * 1024
+
 
 def log_step(step_name: str, start_time: datetime | None = None) -> datetime:
     now = datetime.now()
@@ -275,7 +277,7 @@ def get_sra_info(
 def check_disk_space(
     target_dir: Path,
     required_bytes: int,
-    safety_factor: float = 1.8,
+    safety_factor: float = 1.3,
 ) -> None:
     target_dir.mkdir(parents=True, exist_ok=True)
     free_bytes = shutil.disk_usage(target_dir).free
@@ -290,90 +292,97 @@ def check_disk_space(
         )
 
 
-def _download_range_part(
+def _download_chunk(
     url: str,
-    part_path: Path,
-    part_idx: int,
+    dest_dir: Path,
+    srr_id: str,
+    chunk_idx: int,
     range_start: int,
     range_end: int,
     expected_total_size: int,
+    fd: int,
     max_retries: int,
     retry_delay: float,
-    download_timeout: int,
+    chunk_timeout: int,
     stop_events: tuple[threading.Event, ...],
-) -> Path:
-    part_len = range_end - range_start + 1
+) -> int:
+    chunk_len = range_end - range_start + 1
+    chunk_tmp = dest_dir / f"{srr_id}.chunk{chunk_idx}.tmp"
+    done = 0
     no_progress_failures = 0
     total_attempts = 0
-    max_total_attempts = max(max_retries * 4, 8)
+    max_no_progress = max(max_retries + 2, 5)
+    max_total_attempts = 25
     last_error = ""
 
-    while True:
+    while done < chunk_len:
         if _any_event_set(stop_events):
-            raise InterruptedError(f"Download interrupted on part {part_idx}")
+            chunk_tmp.unlink(missing_ok=True)
+            raise InterruptedError(f"Download interrupted on chunk {chunk_idx}")
 
-        existing = part_path.stat().st_size if part_path.exists() else 0
-        if existing == part_len:
-            return part_path
-        if existing > part_len:
-            part_path.unlink(missing_ok=True)
-            existing = 0
-
-        cur_start = range_start + existing
-        part_tmp = part_path.with_name(part_path.name + ".chunk")
-        part_tmp.unlink(missing_ok=True)
+        cur_start = range_start + done
         total_attempts += 1
+        chunk_tmp.unlink(missing_ok=True)
 
         cmd = [
             "curl",
             "-sS",
+            "-L",
+            "--http1.1",
             "--connect-timeout",
             "30",
             "--speed-limit",
             "10240",
             "--speed-time",
-            "60",
+            "45",
             "-r",
             f"{cur_start}-{range_end}",
             "-o",
-            str(part_tmp),
+            str(chunk_tmp),
             "-w",
             "%{http_code}",
             url,
         ]
         rc, out, err, interrupted, timed_out = run_subprocess_interruptible(
             cmd,
-            timeout=download_timeout,
+            timeout=chunk_timeout,
             stop_events=stop_events,
         )
         if interrupted:
-            part_tmp.unlink(missing_ok=True)
-            raise InterruptedError(f"Download interrupted on part {part_idx}")
+            chunk_tmp.unlink(missing_ok=True)
+            raise InterruptedError(f"Download interrupted on chunk {chunk_idx}")
 
         http_code = out.strip()
         valid_status = http_code == "206" or (
             http_code == "200" and cur_start == 0 and range_end == expected_total_size - 1
         )
+        got = chunk_tmp.stat().st_size if chunk_tmp.exists() else 0
         made_progress = False
 
-        if valid_status and part_tmp.exists():
-            got = part_tmp.stat().st_size
-            if got > 0 and existing + got <= part_len:
-                if existing == 0:
-                    part_tmp.replace(part_path)
-                else:
-                    with part_tmp.open("rb") as src_f, part_path.open("ab") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f, 4 * 1024 * 1024)
-                    part_tmp.unlink(missing_ok=True)
-                new_size = part_path.stat().st_size
-                if new_size == part_len:
-                    return part_path
-                if got >= 1024 * 1024:
-                    made_progress = True
-            else:
-                part_tmp.unlink(missing_ok=True)
+        if valid_status and got > 0 and done + got <= chunk_len:
+            try:
+                offset = cur_start
+                with chunk_tmp.open("rb") as src_f:
+                    while True:
+                        buf = src_f.read(4 * 1024 * 1024)
+                        if not buf:
+                            break
+                        written = 0
+                        while written < len(buf):
+                            n = os.pwrite(fd, buf[written:], offset + written)
+                            if n <= 0:
+                                raise OSError(f"Short pwrite on chunk {chunk_idx}")
+                            written += n
+                        offset += len(buf)
+            finally:
+                chunk_tmp.unlink(missing_ok=True)
+            done += got
+            if done == chunk_len:
+                return chunk_len
+            if got >= 256 * 1024:
+                made_progress = True
         else:
-            part_tmp.unlink(missing_ok=True)
+            chunk_tmp.unlink(missing_ok=True)
 
         if made_progress:
             no_progress_failures = 0
@@ -381,22 +390,28 @@ def _download_range_part(
             no_progress_failures += 1
 
         last_error = (
-            f"timeout after {download_timeout}s"
+            f"timeout after {chunk_timeout}s"
             if timed_out
-            else f"rc={rc}, http={http_code}, err={err.strip()}"
+            else f"rc={rc}, http={http_code}, done={done}/{chunk_len}, err={err.strip()}"
         )
-        if no_progress_failures >= max_retries or total_attempts >= max_total_attempts:
+        if no_progress_failures >= max_no_progress or total_attempts >= max_total_attempts:
             raise RuntimeError(
-                f"Part {part_idx} failed after {total_attempts} attempts ({last_error})"
+                f"Chunk {chunk_idx} failed for {srr_id} after {total_attempts} attempts ({last_error})"
             )
 
-        wait_s = compute_backoff_delay(max(no_progress_failures, 1), retry_delay)
+        wait_s = (
+            random.uniform(3.0, 8.0)
+            if made_progress
+            else compute_backoff_delay(no_progress_failures, retry_delay)
+        )
         print(
-            f"[WARN] Part {part_idx} incomplete ({last_error}); "
+            f"[WARN] {srr_id} chunk {chunk_idx} incomplete ({last_error}); "
             f"resuming in {wait_s:.1f}s..."
         )
         if sleep_with_stop(wait_s, stop_events):
-            raise InterruptedError(f"Download interrupted on part {part_idx}")
+            raise InterruptedError(f"Download interrupted on chunk {chunk_idx}")
+
+    return chunk_len
 
 
 def download_sra_from_s3(
@@ -417,56 +432,73 @@ def download_sra_from_s3(
         return final_sra
     final_sra.unlink(missing_ok=True)
 
-    check_disk_space(dest_dir, expected_size, safety_factor=1.8)
+    check_disk_space(dest_dir, expected_size, safety_factor=1.3)
 
-    n_parts = min(connections, max(1, expected_size // (10 * 1024 * 1024)))
-    chunk_size = expected_size // n_parts
-    ranges: list[tuple[int, int, int, Path]] = []
-    for i in range(n_parts):
-        start = i * chunk_size
-        end = (expected_size - 1) if i == n_parts - 1 else ((i + 1) * chunk_size - 1)
-        part_path = dest_dir / f"{srr_id}.part{i}"
-        ranges.append((i, start, end, part_path))
+    ranges: list[tuple[int, int, int]] = []
+    idx = 0
+    for start in range(0, expected_size, CHUNK_SIZE_BYTES):
+        end = min(start + CHUNK_SIZE_BYTES - 1, expected_size - 1)
+        ranges.append((idx, start, end))
+        idx += 1
 
+    n_chunks = len(ranges)
+    workers = min(connections, max(1, n_chunks))
+    chunk_timeout = max(300, min(download_timeout, 600))
     abort_event = threading.Event()
     stop_events = (stop_event, abort_event) if stop_event is not None else (abort_event,)
 
-    t0 = log_step(
-        f"S3 download {srr_id} ({expected_size / 1e9:.2f} GB, {n_parts} connections)"
-    )
-    with ThreadPoolExecutor(max_workers=n_parts) as pool:
-        futures = [
-            pool.submit(
-                _download_range_part,
-                url,
-                part_path,
-                part_idx,
-                start,
-                end,
-                expected_size,
-                max_retries,
-                retry_delay,
-                download_timeout,
-                stop_events,
-            )
-            for part_idx, start, end, part_path in ranges
-        ]
-        try:
-            for fut in as_completed(futures):
-                fut.result()
-        except BaseException:
-            abort_event.set()
-            raise
-
     assembled_tmp = dest_dir / f"{srr_id}.sra.tmp"
     assembled_tmp.unlink(missing_ok=True)
-    ranges[0][3].replace(assembled_tmp)
-    with assembled_tmp.open("ab") as dst_f:
-        for _, _, _, part_path in ranges[1:]:
-            with part_path.open("rb") as src_f:
-                shutil.copyfileobj(src_f, dst_f, 8 * 1024 * 1024)
-            part_path.unlink(missing_ok=True)
+    fd = os.open(assembled_tmp, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
 
+    t0 = log_step(
+        f"S3 download {srr_id} ({expected_size / 1e9:.2f} GB, {n_chunks} chunks, {workers} connections)"
+    )
+    done_chunks = 0
+    done_bytes = 0
+    try:
+        os.ftruncate(fd, expected_size)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _download_chunk,
+                    url,
+                    dest_dir,
+                    srr_id,
+                    chunk_idx,
+                    start,
+                    end,
+                    expected_size,
+                    fd,
+                    max_retries,
+                    retry_delay,
+                    chunk_timeout,
+                    stop_events,
+                )
+                for chunk_idx, start, end in ranges
+            ]
+            try:
+                for fut in as_completed(futures):
+                    done_bytes += fut.result()
+                    done_chunks += 1
+                    if done_chunks == 1 or done_chunks == n_chunks or done_chunks % 10 == 0:
+                        elapsed = max((datetime.now() - t0).total_seconds(), 0.001)
+                        mb_s = (done_bytes / 1e6) / elapsed
+                        print(
+                            f"[{srr_id}] S3 progress: {done_chunks}/{n_chunks} chunks "
+                            f"({done_bytes / 1e9:.2f}/{expected_size / 1e9:.2f} GB, {mb_s:.2f} MB/s)"
+                        )
+            except BaseException:
+                abort_event.set()
+                for pending in futures:
+                    pending.cancel()
+                raise
+    except BaseException:
+        os.close(fd)
+        assembled_tmp.unlink(missing_ok=True)
+        raise
+
+    os.close(fd)
     actual_size = assembled_tmp.stat().st_size
     if actual_size != expected_size:
         assembled_tmp.unlink(missing_ok=True)
