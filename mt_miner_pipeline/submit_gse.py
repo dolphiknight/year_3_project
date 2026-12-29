@@ -8,16 +8,24 @@ import sys
 
 from mt_miner.config import (
     DEFAULT_BLOCK_SIZE,
+    DEFAULT_CHECKPOINT_INTERVAL,
     DEFAULT_CONDA_ENV,
     DEFAULT_CONDA_SH,
+    DEFAULT_DOWNLOAD_CONNECTIONS,
+    DEFAULT_DOWNLOAD_TIMEOUT,
+    DEFAULT_EXCLUDE_EDGES,
     DEFAULT_MAX_PARALLEL,
+    DEFAULT_MAX_RETRIES,
     DEFAULT_MEM,
     DEFAULT_MIN_DEPTH,
     DEFAULT_NUCLEAR_REF_FASTA,
+    DEFAULT_PARTITION,
     DEFAULT_PLATEAU_A,
     DEFAULT_PROCESSED_ROOT,
     DEFAULT_REF_FASTA,
     DEFAULT_RESULTS_ROOT,
+    DEFAULT_RETRY_DELAY,
+    DEFAULT_SLURM_SIGNAL,
     DEFAULT_THREADS,
     DEFAULT_TIME,
     VALID_READ_MODES,
@@ -25,12 +33,20 @@ from mt_miner.config import (
 from mt_miner.metadata import fetch_and_save_study_metadata
 
 
+def _has_sbatch_flag(extra_args: list[str], prefixes: tuple[str, ...]) -> bool:
+    for arg in extra_args:
+        for prefix in prefixes:
+            if arg == prefix or arg.startswith(prefix + "="):
+                return True
+    return False
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Fetch SRA runinfo and GEO clinical metadata for a GSE accession, "
             "save metadata tables, and submit a SLURM array job running slurm_worker.sbatch. "
-            "Any unrecognized flags (e.g., --partition, --account, --nodelist) are forwarded directly to sbatch."
+            "Any unrecognized flags are forwarded directly to sbatch."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
@@ -39,20 +55,20 @@ def build_parser() -> argparse.ArgumentParser:
     study_group.add_argument(
         "gse",
         metavar="GSE",
-        help="GEO Series accession to process (e.g., GSE333596). Required.",
+        help="GEO Series accession to process (e.g., GSE294300). Required.",
     )
     study_group.add_argument(
         "--out-gse",
         default=None,
         metavar="NAME",
-        help="Output directory name under --processed-root (defaults to the uppercase GSE accession).",
+        help="Output directory name under --processed-root.",
     )
     study_group.add_argument(
         "--max-parallel",
         type=int,
         default=DEFAULT_MAX_PARALLEL,
         metavar="INT",
-        help="Maximum number of concurrent SLURM array tasks (positive integer).",
+        help="Maximum number of concurrent SLURM array tasks.",
     )
     study_group.add_argument(
         "--processed-root",
@@ -71,33 +87,101 @@ def build_parser() -> argparse.ArgumentParser:
     pipe_group.add_argument(
         "--keep-fastq",
         action="store_true",
-        help="Keep downloaded FASTQ blocks under <out-gse>/<srr>/fastq instead of deleting them.",
+        help="Keep extracted FASTQ blocks under <out-gse>/<srr>/fastq.",
     )
     pipe_group.add_argument(
         "--keep-bam",
         action="store_true",
-        help="Keep per-block and cumulative BAM files instead of deleting them.",
+        help="Keep per-block and cumulative BAM files after completion.",
     )
     pipe_group.add_argument(
         "--block-size",
         type=int,
         default=DEFAULT_BLOCK_SIZE,
         metavar="INT",
-        help="Number of SRA spots downloaded per iteration.",
+        help="Number of SRA spots extracted per iteration.",
     )
     pipe_group.add_argument(
         "--min-depth",
         type=int,
         default=DEFAULT_MIN_DEPTH,
         metavar="INT",
-        help="Minimum coverage depth for a position to count as covered in plateau detection.",
+        help="Minimum coverage depth for a position to count as covered.",
     )
     pipe_group.add_argument(
         "--a",
         type=int,
         default=DEFAULT_PLATEAU_A,
         metavar="INT",
-        help="Minimum newly covered positions (>= --min-depth) gained per iteration to continue.",
+        help="Minimum newly covered positions (>= --min-depth) per iteration to continue.",
+    )
+    pipe_group.add_argument(
+        "--max-blocks",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="Optional hard cap on number of blocks processed per SRR.",
+    )
+    pipe_group.add_argument(
+        "--target-median-depth",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="Optional early-stop target median depth.",
+    )
+    pipe_group.add_argument(
+        "--target-covered-pct",
+        type=float,
+        default=None,
+        metavar="PCT",
+        help="Optional early-stop percentage (0-100) of bases >= --min-depth.",
+    )
+    pipe_group.add_argument(
+        "--exclude-edges",
+        type=int,
+        default=DEFAULT_EXCLUDE_EDGES,
+        metavar="BP",
+        help="Bases excluded from each linear end of chrM during plateau and target checks.",
+    )
+    pipe_group.add_argument(
+        "--download-connections",
+        type=int,
+        default=DEFAULT_DOWNLOAD_CONNECTIONS,
+        metavar="INT",
+        help="Parallel HTTP range connections per task for S3 .sra download (1-6).",
+    )
+    pipe_group.add_argument(
+        "--download-timeout",
+        type=int,
+        default=DEFAULT_DOWNLOAD_TIMEOUT,
+        metavar="SEC",
+        help="Per-attempt timeout in seconds for download calls.",
+    )
+    pipe_group.add_argument(
+        "--max-retries",
+        type=int,
+        default=DEFAULT_MAX_RETRIES,
+        metavar="INT",
+        help="Maximum consecutive retry attempts on failure.",
+    )
+    pipe_group.add_argument(
+        "--retry-delay",
+        type=float,
+        default=DEFAULT_RETRY_DELAY,
+        metavar="SEC",
+        help="Base backoff delay in seconds.",
+    )
+    pipe_group.add_argument(
+        "--checkpoint-interval",
+        type=int,
+        default=DEFAULT_CHECKPOINT_INTERVAL,
+        metavar="INT",
+        help="Refresh cum_pileup.txt and nucleotide_counts.tsv every N blocks.",
+    )
+    pipe_group.add_argument(
+        "--no-resume",
+        action="store_true",
+        help="Ignore existing checkpoint.json and start from block 1.",
     )
     pipe_group.add_argument(
         "--read-mode",
@@ -115,7 +199,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--nuclear-ref-fasta",
         default=DEFAULT_NUCLEAR_REF_FASTA,
         metavar="FASTA",
-        help="Path to the BWA-indexed nuclear reference FASTA for score filtering.",
+        help="Path to the BWA-indexed nuclear reference FASTA.",
     )
     pipe_group.add_argument(
         "--skip-nuclear-filter",
@@ -135,18 +219,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     slurm_group = parser.add_argument_group("SLURM / Environment Options")
     slurm_group.add_argument(
+        "-p",
+        "--partition",
+        default=DEFAULT_PARTITION,
+        metavar="PARTITION",
+        help="SLURM partition name.",
+    )
+    slurm_group.add_argument(
         "-c",
         "--cpus-per-task",
         type=int,
         default=DEFAULT_THREADS,
         metavar="INT",
-        help="Number of CPUs per SLURM array task (also passed as --threads to run_srr.py).",
+        help="Number of CPUs per SLURM array task.",
     )
     slurm_group.add_argument(
         "--mem",
         default=DEFAULT_MEM,
         metavar="SIZE",
-        help="Memory allocation per SLURM array task (e.g., 16G, 32G).",
+        help="Memory allocation per SLURM array task.",
     )
     slurm_group.add_argument(
         "-t",
@@ -160,38 +251,38 @@ def build_parser() -> argparse.ArgumentParser:
         "--job-name",
         default=None,
         metavar="NAME",
-        help="SLURM job name (defaults to mt_miner_<GSE>).",
+        help="SLURM job name.",
     )
     slurm_group.add_argument(
         "-o",
         "--output",
         default=None,
         metavar="PATH",
-        help="SLURM stdout log pattern (defaults to <results-root>/run_<gse>/%%x_%%A_%%a.out).",
+        help="SLURM stdout log pattern.",
     )
     slurm_group.add_argument(
         "-e",
         "--error",
         default=None,
         metavar="PATH",
-        help="SLURM stderr log pattern (defaults to <results-root>/run_<gse>/%%x_%%A_%%a.err).",
+        help="SLURM stderr log pattern.",
     )
     slurm_group.add_argument(
         "--conda-sh",
         default=DEFAULT_CONDA_SH,
         metavar="PATH",
-        help="Path to conda.sh sourced by the SLURM worker (defaults to MT_MINER_CONDA_SH env var).",
+        help="Path to conda.sh sourced by the SLURM worker.",
     )
     slurm_group.add_argument(
         "--conda-env",
         default=DEFAULT_CONDA_ENV,
         metavar="ENV",
-        help="Conda environment name or path activated by the SLURM worker.",
+        help="Conda environment name activated by the SLURM worker.",
     )
     slurm_group.add_argument(
         "--dry-run",
         action="store_true",
-        help="Fetch metadata and print the sbatch command without submitting the job.",
+        help="Fetch metadata and print the sbatch command without submitting.",
     )
     return parser
 
@@ -263,9 +354,27 @@ def main() -> None:
         str(args.min_depth),
         "--a",
         str(args.a),
+        "--exclude-edges",
+        str(args.exclude_edges),
+        "--download-connections",
+        str(args.download_connections),
+        "--download-timeout",
+        str(args.download_timeout),
+        "--max-retries",
+        str(args.max_retries),
+        "--retry-delay",
+        str(args.retry_delay),
+        "--checkpoint-interval",
+        str(args.checkpoint_interval),
         "--read-mode",
         args.read_mode,
     ]
+    if args.max_blocks is not None:
+        py_args.extend(["--max-blocks", str(args.max_blocks)])
+    if args.target_median_depth is not None:
+        py_args.extend(["--target-median-depth", str(args.target_median_depth)])
+    if args.target_covered_pct is not None:
+        py_args.extend(["--target-covered-pct", str(args.target_covered_pct)])
     if args.keep_fastq:
         py_args.append("--keep-fastq")
     if args.keep_bam:
@@ -274,6 +383,8 @@ def main() -> None:
         py_args.append("--skip-nuclear-filter")
     if args.include_technical:
         py_args.append("--include-technical")
+    if args.no_resume:
+        py_args.append("--no-resume")
     if args.verbose:
         py_args.append("--verbose")
 
@@ -286,13 +397,22 @@ def main() -> None:
         f"--time={args.time}",
         f"--output={out_log}",
         f"--error={err_log}",
-        *sbatch_extra_args,
-        str(worker_script),
-        str(run_srr_script),
-        str(srr_file),
-        str(processed_root),
-        *py_args,
     ]
+    if args.partition and not _has_sbatch_flag(sbatch_extra_args, ("-p", "--partition")):
+        sbatch_cmd.append(f"--partition={args.partition}")
+    if not _has_sbatch_flag(sbatch_extra_args, ("--signal",)):
+        sbatch_cmd.append(f"--signal={DEFAULT_SLURM_SIGNAL}")
+
+    sbatch_cmd.extend(
+        [
+            *sbatch_extra_args,
+            str(worker_script),
+            str(run_srr_script),
+            str(srr_file),
+            str(processed_root),
+            *py_args,
+        ]
+    )
 
     env = os.environ.copy()
     if args.conda_sh:
@@ -304,7 +424,15 @@ def main() -> None:
     print(f"Saved SRA runinfo metadata to {saved_sra}")
     if saved_geo is not None:
         print(f"Saved GEO metadata to {saved_geo}")
-    print(f"Submitting SLURM array 1-{n_srrs}%{throttle} -> output GSE dir: {out_gse}")
+    print(
+        f"[PARAMS] gse={gse} out_gse={out_gse} partition={args.partition} "
+        f"max_parallel={throttle} mem={args.mem} time={args.time} "
+        f"nuclear_filter={'OFF' if args.skip_nuclear_filter else 'ON'} "
+        f"block_size={args.block_size} min_depth={args.min_depth} a={args.a} "
+        f"max_blocks={args.max_blocks} target_median_depth={args.target_median_depth} "
+        f"target_covered_pct={args.target_covered_pct} exclude_edges={args.exclude_edges} "
+        f"download_connections={args.download_connections}"
+    )
 
     if args.dry_run:
         print("Dry-run sbatch command:")
@@ -318,3 +446,4 @@ if __name__ == "__main__":
     main()
 
 
+    
