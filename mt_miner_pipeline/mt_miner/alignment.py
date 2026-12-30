@@ -283,6 +283,7 @@ def pileup_bam(
     pileup_cmd = [
         "bcftools",
         "mpileup",
+        "-A",
         "-f",
         str(ref_fasta),
         "-d",
