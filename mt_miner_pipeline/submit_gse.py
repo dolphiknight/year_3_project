@@ -284,6 +284,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fetch metadata and print the sbatch command without submitting.",
     )
+    pipe_group.add_argument(
+        "--skip-metadata",
+        action="store_true",
+        help="Skip writing per-SRR metadata files inside each SRR directory.",
+    )
     return parser
 
 
@@ -387,6 +392,11 @@ def main() -> None:
         py_args.append("--no-resume")
     if args.verbose:
         py_args.append("--verbose")
+    py_args.extend(["--sra-metadata", str(saved_sra)])
+    if saved_geo is not None:
+        py_args.extend(["--geo-metadata", str(saved_geo)])
+    if args.skip_metadata:
+        py_args.append("--skip-metadata")
 
     sbatch_cmd = [
         "sbatch",

@@ -74,6 +74,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Compress extracted FASTQ files with gzip.",
     )
+    io_group.add_argument(
+        "--sra-metadata",
+        default=None,
+        metavar="TSV",
+        help="Optional study-level metadata_sra.tsv path for local per-SRR lookup.",
+    )
+    io_group.add_argument(
+        "--geo-metadata",
+        default=None,
+        metavar="TSV",
+        help="Optional study-level metadata_geo.tsv path for local per-SRR lookup.",
+    )
+    io_group.add_argument(
+        "--skip-metadata",
+        action="store_true",
+        help="Skip saving per-SRR metadata files.",
+    )
 
     iter_group = parser.add_argument_group("Iterative Extraction & Stop Criteria")
     iter_group.add_argument(
@@ -248,6 +265,9 @@ def main() -> None:
         exclude_edges=args.exclude_edges,
         checkpoint_interval=args.checkpoint_interval,
         resume=not args.no_resume,
+        sra_meta_path=args.sra_metadata,
+        geo_meta_path=args.geo_metadata,
+        skip_metadata=args.skip_metadata,
     )
 
 

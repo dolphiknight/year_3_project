@@ -6,6 +6,7 @@ import signal
 import tempfile
 import threading
 
+from mt_miner.metadata import resolve_and_save_srr_metadata
 from mt_miner.alignment import align_block, filter_sam_against_nuclear, pileup_bam, sam2bam
 from mt_miner.config import (
     DEFAULT_BLOCK_SIZE,
@@ -94,6 +95,9 @@ def process_single_srr(
     exclude_edges: int = DEFAULT_EXCLUDE_EDGES,
     checkpoint_interval: int = DEFAULT_CHECKPOINT_INTERVAL,
     resume: bool = True,
+    sra_meta_path: Path | str | None = None,
+    geo_meta_path: Path | str | None = None,
+    skip_metadata: bool = False,
 ) -> Path | None:
     if read_mode not in VALID_READ_MODES:
         raise ValueError(f"read_mode must be one of {list(VALID_READ_MODES)}, got: {read_mode}")
@@ -164,6 +168,32 @@ def process_single_srr(
     checkpoint_path = cum_tree["checkpoint_path"]
     summary_path = srr_tree["work_dir"] / "srr_summary.tsv"
     base_table_path = cum_tree["cum_pileup_path"].with_name("nucleotide_counts.tsv")
+
+    if not skip_metadata:
+        meta_json_path = srr_tree["work_dir"] / "srr_metadata.json"
+        meta_tsv_path = srr_tree["work_dir"] / "srr_metadata.tsv"
+        if not (meta_json_path.is_file() and meta_tsv_path.is_file()):
+            resolved_sra_meta = (
+                Path(sra_meta_path)
+                if sra_meta_path is not None
+                else (Path(processed_root) / gse / "metadata_sra.tsv" if gse else None)
+            )
+            resolved_geo_meta = (
+                Path(geo_meta_path)
+                if geo_meta_path is not None
+                else (Path(processed_root) / gse / "metadata_geo.tsv" if gse else None)
+            )
+            saved_meta = resolve_and_save_srr_metadata(
+                srr_id=srr_id,
+                work_dir=srr_tree["work_dir"],
+                gse=gse,
+                sra_meta_path=resolved_sra_meta,
+                geo_meta_path=resolved_geo_meta,
+                fetch_remote=True,
+            )
+            if saved_meta is not None:
+                print(
+                    f"[{srr_id}] Saved per-SRR metadata to: {saved_meta[0]} and {saved_meta[1]}")
 
     stop_event = threading.Event()
     prev_sigterm = None
